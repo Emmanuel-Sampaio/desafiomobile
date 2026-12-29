@@ -1,6 +1,6 @@
 # 📱 Guia do Usuário - Chat Bluetooth App
 
-Bem-vindo ao **Chat Bluetooth App**, um aplicativo de **mensagens locais entre dispositivos Android via Bluetooth**. Com ele, você pode **trocar mensagens de texto, enviar fotos da galeria ou da câmera, gravar áudios e reproduzi-los** — tudo isso **sem precisar de internet**! 
+Bem-vindo ao **Chat Bluetooth App**, um aplicativo de **mensagens locais entre dispositivos Android via Bluetooth**. Com ele, você pode **trocar mensagens de texto, enviar fotos da câmera, gravar áudios e reproduzi-los** — tudo isso **sem precisar de internet**! 
 Para o desenvolvimento desse APP, utilizei react-native CLI, pois era um projeto de médio porte e utilizava bibliotecas nativas, como a do bluetooth, bibliotecas essas que o expo não dá suporte.
 
 ---
@@ -9,7 +9,7 @@ Para o desenvolvimento desse APP, utilizei react-native CLI, pois era um projeto
 
 - Conectar com outro celular via Bluetooth
 - Trocar mensagens de texto
-- Enviar imagens da câmera ou galeria
+- Enviar fotos tiradas na hora com a câmera
 - Gravar e enviar áudios
 - Reproduzir áudios recebidos
 - Acessar todo o histórico da conversa (mesmo ao fechar o app)
@@ -25,7 +25,7 @@ Antes de começar, garanta que:
    - Bluetooth
    - Localização
    - Microfone
-   - Armazenamento (caso queira enviar fotos ou áudios)
+   - Câmera (caso queira enviar fotos)
 
 ---
 
@@ -38,25 +38,28 @@ Antes de começar, garanta que:
 
 ### 2. **Conectar via Bluetooth**
 
-- Na tela principal, o app mostrará os dispositivos disponíveis.
-- Toque no nome do dispositivo com o qual deseja se conectar.
-- Aguarde a conexão ser estabelecida.
+Um celular espera e o outro conecta:
+
+- No **primeiro celular**, toque em **Aguardar conexão**.
+- No **segundo celular**, toque em **Dispositivos emparelhados** e escolha o primeiro.
+- A conversa abre nos dois aparelhos quando eles se reconhecem.
+
+Se aparecer "Não foi possível conectar", confira se o outro celular está em **Aguardar conexão**.
 
 ### 3. **Enviar mensagens**
 
 - Use o campo de digitação para escrever e enviar uma mensagem de texto.
-- A mensagem aparecerá no histórico logo abaixo.
+- A mensagem aparecerá no histórico. Se o envio falhar, ela fica marcada como **Não enviada**.
 
-### 4. **Enviar uma imagem**
+### 4. **Enviar uma foto**
 
-- Toque no botão de imagem 📷.
-- Escolha se deseja tirar uma nova foto ou selecionar da galeria.
-- A imagem será enviada e exibida na conversa.
+- Toque no botão da câmera 📷 e tire a foto.
+- A foto será reduzida, enviada e exibida na conversa.
 
 ### 5. **Gravar e enviar um áudio**
 
 - Toque no botão de microfone 🎤.
-- Mantenha pressionado para gravar, e solte para enviar.
+- A gravação começa na hora. Toque em **Enviar** ao terminar, ou em **Cancelar** para descartar.
 - O áudio será enviado e o outro usuário poderá reproduzi-lo com um toque.
 
 ### 6. **Ouvir áudios recebidos**
@@ -78,6 +81,25 @@ Antes de começar, garanta que:
 - O app só funciona entre **dispositivos Android**.
 - Certifique-se de que os dois celulares estejam próximos e com o Bluetooth ativado.
 - O envio de mídia (imagens e áudios) pode demorar alguns segundos, dependendo do tamanho do arquivo.
+
+---
+
+## 🚧 Limitações conhecidas
+
+- **Falta validar em aparelhos físicos.** A comunicação foi testada com dois celulares simulados (`npx jest protocolo conexao`), mas a versão atual ainda não foi testada entre dois Androids reais.
+- Conversa entre **dois aparelhos por vez**, com o app aberto nos dois.
+- Ao sair da conversa, a conexão é encerrada e é preciso conectar de novo.
+- Fotos e áudios têm limite de **1 MB** (cerca de 4 minutos de áudio).
+- "Enviada" significa que o Bluetooth aceitou a mensagem; não há confirmação de leitura.
+- Mensagens não enviadas não são reenviadas automaticamente.
+- O app não adiciona criptografia própria às mensagens.
+
+### O que impedia a troca de mensagens na primeira versão
+
+1. Os dois celulares tentavam conectar e nenhum aguardava a conexão (`accept()`). A biblioteca podia informar sucesso mesmo assim, por alcançar outro serviço do aparelho. Agora um lado aguarda, e os dois confirmam que estão falando com este app antes de abrir a conversa.
+2. As mensagens saíam sem o delimitador `\n`, e a biblioteca só entrega uma mensagem ao encontrá-lo.
+3. O erro de envio era apenas registrado no log, e a mensagem aparecia como se tivesse sido enviada.
+4. Fotos e áudios enviavam o caminho do arquivo, que só existe no celular de origem. Agora o conteúdo é enviado.
 
 ---
 

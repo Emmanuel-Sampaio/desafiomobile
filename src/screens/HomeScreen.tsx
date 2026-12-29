@@ -15,6 +15,7 @@ import {
 import BluetoothClassic, {
   BluetoothDevice,
 } from 'react-native-bluetooth-classic';
+import {aguardarConexao, cancelarEspera, conectar} from '../bluetooth/conexao';
 
 
 const HomeScreen = ({navigation}: any) => {
@@ -24,10 +25,11 @@ const HomeScreen = ({navigation}: any) => {
   const [selectedDevice, setSelectedDevice] = useState<BluetoothDevice | null>(null);
   const [pairedModalVisible, setPairedModalVisible] = useState(false);
   const [pairedDevices, setPairedDevices] = useState<BluetoothDevice[]>([]);
- 
+  const [aguardando, setAguardando] = useState(false);
+  const [conectando, setConectando] = useState(false);
 
-  
-
+  // Se a tela for desmontada, ninguém mais está esperando.
+  useEffect(() => cancelarEspera, []);
 
   // Verifica se o Bluetooth está ativado
   const checkBluetoothState = async () => {
@@ -126,14 +128,20 @@ const HomeScreen = ({navigation}: any) => {
   };
   
 
+  // As permissões vêm primeiro: no Android 12+, pedir para ligar o Bluetooth
+  // já exige BLUETOOTH_CONNECT.
+  const prepararBluetooth = async () => {
+    const permissionOk = await requestPermissions();
+    if (!permissionOk) {
+      Alert.alert('Permissões necessárias', 'Permissões Bluetooth negadas.');
+      return false;
+    }
+    return checkBluetoothState();
+  };
+
   const scanDevices = async () => {
     try {
-      const bluetoothOk = await checkBluetoothState();
-      if (!bluetoothOk) return;
-  
-      const permissionOk = await requestPermissions();
-      if (!permissionOk) {
-        Alert.alert('Permissões necessárias', 'Permissões Bluetooth negadas.');
+      if (!(await prepararBluetooth())) {
         return;
       }
   
@@ -181,28 +189,52 @@ const HomeScreen = ({navigation}: any) => {
     );
   };
 
+  const abrirChat = (nome: string, address: string) => {
+    setModalVisible(false);
+    setPairedModalVisible(false);
+    navigation.navigate('Chat', {device: {name: nome || address, address}});
+  };
+
+  // Este celular liga; o outro precisa estar em "Aguardar conexão".
   const connectToDevice = async (device: BluetoothDevice) => {
+    setConectando(true);
     try {
-      const isConnected = await BluetoothClassic.connectToDevice(device.address);
-      if (isConnected) {
-        Alert.alert('Sucesso', `Conectado a ${device.name || device.address}`);
-        setModalVisible(false);
-        navigation.navigate('Chat', { device });
+      const conexao = await conectar(device.address);
+      abrirChat(conexao.nome, conexao.address);
+    } catch (error) {
+      console.warn('Erro de conexão:', error);
+      Alert.alert(
+        `Não foi possível conectar a ${device.name || device.address}`,
+        'No outro celular, abra este app e toque em "Aguardar conexão". Depois tente de novo aqui.',
+      );
+    } finally {
+      setConectando(false);
+    }
+  };
+
+  // Este celular atende.
+  const esperarConexao = async () => {
+    if (!(await prepararBluetooth())) {
+      return;
+    }
+
+    setAguardando(true);
+    try {
+      const conexao = await aguardarConexao();
+      if (conexao) {
+        abrirChat(conexao.nome, conexao.address);
       }
     } catch (error) {
-      Alert.alert('Erro', `Falha ao conectar a ${device.name || device.address}`);
-      console.error('Erro de conexão:', error);
+      console.warn('Erro ao aguardar conexão:', error);
+      Alert.alert('Erro', 'A conexão não foi concluída. Tente de novo.');
+    } finally {
+      setAguardando(false);
     }
   };
 
   const showPairedDevices = async () => {
     try {
-      const bluetoothOk = await checkBluetoothState();
-      if (!bluetoothOk) return;
-  
-      const permissionOk = await requestPermissions();
-      if (!permissionOk) {
-        Alert.alert('Permissões necessárias', 'Permissões Bluetooth negadas.');
+      if (!(await prepararBluetooth())) {
         return;
       }
   
@@ -235,6 +267,37 @@ const HomeScreen = ({navigation}: any) => {
         <Text style={styles.buttonText}>Dispositivos emparelhados</Text>
       </TouchableOpacity>
 
+      <TouchableOpacity style={styles.button} onPress={esperarConexao}>
+        <Text style={styles.buttonText}>Aguardar conexão</Text>
+      </TouchableOpacity>
+
+      <Modal
+        visible={aguardando}
+        transparent
+        animationType="fade"
+        onRequestClose={cancelarEspera}
+      >
+        <View style={styles.modalContainer}>
+          <View style={styles.modalBox}>
+            <Text style={styles.modalTitle}>Aguardando conexão</Text>
+            <View style={styles.scanningContainer}>
+              <ActivityIndicator size="large" color="#004AAD" />
+              <Text style={styles.scanningText}>
+                No outro celular, escolha este aparelho na lista.
+              </Text>
+            </View>
+            <View style={styles.modalButtons}>
+              <TouchableOpacity
+                style={[styles.modalButton, styles.closeButton]}
+                onPress={cancelarEspera}
+              >
+                <Text style={styles.modalButtonText}>Cancelar</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </View>
+      </Modal>
+
       <Modal
         visible={modalVisible}
         transparent
@@ -243,7 +306,9 @@ const HomeScreen = ({navigation}: any) => {
       >
         <View style={styles.modalContainer}>
           <View style={styles.modalBox}>
-            <Text style={styles.modalTitle}>Dispositivos Bluetooth</Text>
+            <Text style={styles.modalTitle}>
+              {conectando ? 'Conectando...' : 'Dispositivos Bluetooth'}
+            </Text>
             
             {isScanning ? (
               <View style={styles.scanningContainer}>
@@ -263,6 +328,7 @@ const HomeScreen = ({navigation}: any) => {
                       selectedDevice?.address === item.address && styles.selectedDevice
                     ]} 
                     onPress={() => handleDeviceSelect(item)}
+                    disabled={conectando}
                   >
                     <Text style={styles.deviceText}>
                       {item.name || 'Dispositivo desconhecido'}
@@ -302,7 +368,9 @@ const HomeScreen = ({navigation}: any) => {
   
   <View style={styles.modalContainer}>
     <View style={styles.modalBox}>
-      <Text style={styles.modalTitle}>Dispositivos Emparelhados</Text>
+      <Text style={styles.modalTitle}>
+        {conectando ? 'Conectando...' : 'Dispositivos Emparelhados'}
+      </Text>
 
       {pairedDevices.length === 0 ? (
         <Text style={styles.noDevicesText}>Nenhum dispositivo emparelhado encontrado</Text>
@@ -317,6 +385,7 @@ const HomeScreen = ({navigation}: any) => {
                 selectedDevice?.address === item.address && styles.selectedDevice,
               ]}
               onPress={() => handleDeviceSelect(item)}
+              disabled={conectando}
             >
               <Text style={styles.deviceText}>{item.name || 'Dispositivo desconhecido'}</Text>
               <Text style={styles.deviceTextSmall}>{item.address}</Text>

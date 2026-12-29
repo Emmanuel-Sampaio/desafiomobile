@@ -1,28 +1,17 @@
-import React, { useState, useEffect } from 'react';
-import { View, Text, TextInput, FlatList, StyleSheet, TouchableOpacity, Image, PermissionsAndroid, Platform, Modal, Button } from 'react-native';
-import { RouteProp } from '@react-navigation/native';
-import { StackNavigationProp } from '@react-navigation/stack';
+import React, { useState, useEffect, useRef } from 'react';
+import { View, Text, TextInput, FlatList, StyleSheet, TouchableOpacity, Image, PermissionsAndroid, Platform, Modal, Button, Alert } from 'react-native';
+import { NativeStackScreenProps } from '@react-navigation/native-stack';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import AudioRecorderPlayer, { AudioSet, AVEncoderAudioQualityIOSType, AVEncodingOption } from 'react-native-audio-recorder-player';
+import AudioRecorderPlayer, { AudioEncoderAndroidType } from 'react-native-audio-recorder-player';
+import RNFS from 'react-native-fs';
 import Sound from 'react-native-sound';
 import {launchCamera} from 'react-native-image-picker';
-import BluetoothSerial, {BluetoothDevice}  from 'react-native-bluetooth-classic';
+import { conexaoAtual } from '../bluetooth/conexao';
+import { PacoteChat } from '../bluetooth/protocolo';
+import { lerArquivo, salvarArquivo } from '../midia';
+import { RootStackParamList } from '../types/navigation';
 
-
-export type RootStackParamList = {
-  Home: undefined;
-  // agora Chat recebe um BluetoothDevice real
-  Chat: { device: BluetoothDevice };
-  Camera: undefined;
-};
-
-type ChatScreenRouteProp = RouteProp<RootStackParamList, 'Chat'>;
-type ChatScreenNavigationProp = StackNavigationProp<RootStackParamList, 'Chat'>;
-
-type Props = {
-  route: ChatScreenRouteProp;
-  navigation: ChatScreenNavigationProp;
-};
+type Props = NativeStackScreenProps<RootStackParamList, 'Chat'>;
 
 type Mensagem = {
   id: string;
@@ -30,36 +19,66 @@ type Mensagem = {
   deviceId: string;
   timestamp: number;
   isSent: boolean;
-  audioPath?: string; 
+  status?: 'enviando' | 'enviada' | 'falhou';
+  audioPath?: string;
   imageUri?: string;
 };
 
-const ChatScreen: React.FC<Props> = ({ route, navigation }) => {
+// Uma instância só: ela guarda se há gravação em andamento, e recriá-la a cada
+// renderização fazia o stopRecorder() não parar nada.
+const audioRecorderPlayer = new AudioRecorderPlayer();
+
+// Voz em qualidade de telefone: cerca de 240 KB por minuto.
+const AUDIO_PARA_BLUETOOTH = {
+  AudioEncoderAndroid: AudioEncoderAndroidType.AAC,
+  AudioSamplingRateAndroid: 16000,
+  AudioEncodingBitRateAndroid: 32000,
+  AudioChannelsAndroid: 1,
+};
+
+// O Android falha ao encerrar gravações curtas demais.
+const GRAVACAO_MINIMA_MS = 1000;
+
+const novoId = () => `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+const ChatScreen: React.FC<Props> = ({ route }) => {
   const { device } = route.params;
+  const [conexao] = useState(conexaoAtual);
+  const [conectado, setConectado] = useState(conexao?.estaAberta() ?? false);
   const [mensagem, setMensagem] = useState('');
   const [historico, setHistorico] = useState<Mensagem[]>([]);
+  const [historicoCarregado, setHistoricoCarregado] = useState(false);
   const storageKey = `chatHistory_${device.address}`;
-  const audioRecorderPlayer = new AudioRecorderPlayer();
-  const [gravando, setGravando] = useState(false);
-  const [audioPath, setAudioPath] = useState('');
   const [modalVisible, setModalVisible] = useState(false);
+  const inicioGravacao = useRef(0);
 
   useEffect(() => {
     const loadMessages = async () => {
       try {
         const savedMessages = await AsyncStorage.getItem(storageKey);
         if (savedMessages) {
-          setHistorico(JSON.parse(savedMessages));
+          const salvas: Mensagem[] = JSON.parse(savedMessages).map(
+            (item: Mensagem) =>
+              // O app fechou no meio do envio.
+              item.status === 'enviando' ? { ...item, status: 'falhou' } : item,
+          );
+          setHistorico(prev => [...salvas, ...prev]);
         }
+        setHistoricoCarregado(true);
       } catch (error) {
         console.error('Erro ao carregar mensagens:', error);
       }
     };
 
     loadMessages();
-  }, [device.address]);
+  }, [storageKey]);
 
   useEffect(() => {
+    // Salvar antes de carregar apagaria o histórico.
+    if (!historicoCarregado) {
+      return;
+    }
+
     const saveMessages = async () => {
       try {
         await AsyncStorage.setItem(storageKey, JSON.stringify(historico));
@@ -69,91 +88,119 @@ const ChatScreen: React.FC<Props> = ({ route, navigation }) => {
     };
 
     saveMessages();
-  }, [historico]);
-
+  }, [historico, historicoCarregado, storageKey]);
 
   useEffect(() => {
-    let subscription: any;
-  
-    if (device) {
-      const anyDevice = device as any;
-  
-      subscription = anyDevice.onDataReceived((event: { data: string }) => {
-        try {
-          const msg = JSON.parse(event.data);
-  
-          const novaMensagem: Mensagem = {
-            id: Date.now().toString(),
-            texto: msg.type === 'text' ? msg.content : '',
-            deviceId: device.address,
-            timestamp: msg.timestamp || Date.now(),
-            isSent: false,
-            ...(msg.type === 'audio' && { audioPath: msg.content }),
-            ...(msg.type === 'image' && { imageUri: msg.content }),
-          };
-  
-       
-          setHistorico(prev => [...prev, novaMensagem]);
-        } catch (error) {
-          console.error('Erro ao processar dados recebidos via Bluetooth:', error);
-        }
-      });
-    }
-  
-    return () => {
-      if (subscription && typeof subscription.remove === 'function') {
-        subscription.remove();
-      }
-    };
-  }, [device]);
-  
-  
-  
-
-  const enviarmensagembluetooth = async (text: string) => {
-    if (!device || !device.write) {
-      console.warn('Dispositivo Bluetooth não inicializado ou sem método write');
+    if (!conexao) {
       return;
     }
-    const payload = JSON.stringify({
-      type: 'text',
-      content: text,
-      timestamp: Date.now(),
-    });
-  
+
+    const receberMensagem = async (pacote: PacoteChat) => {
+      const novaMensagem: Mensagem = {
+        id: novoId(),
+        texto: '',
+        deviceId: device.address,
+        timestamp: pacote.timestamp,
+        isSent: false,
+      };
+
+      try {
+        if (pacote.type === 'text') {
+          novaMensagem.texto = pacote.content;
+        } else {
+          const uri = await salvarArquivo(pacote.type, novaMensagem.id, pacote.content);
+          if (pacote.type === 'image') {
+            novaMensagem.imageUri = uri;
+          } else {
+            novaMensagem.audioPath = uri;
+          }
+        }
+      } catch (error) {
+        console.error('Erro ao salvar arquivo recebido:', error);
+        novaMensagem.texto = '⚠️ Não foi possível salvar o arquivo recebido';
+      }
+
+      setHistorico(prev => [...prev, novaMensagem]);
+    };
+
+    conexao.aoReceber(receberMensagem);
+    conexao.aoCair(() => setConectado(false));
+    // A conexão pode ter caído entre a tela inicial e esta.
+    setConectado(conexao.estaAberta());
+
+    return () => {
+      conexao.aoReceber(null);
+      conexao.aoCair(null);
+      conexao.fechar();
+    };
+  }, [conexao, device.address]);
+
+  useEffect(() => {
+    return () => {
+      audioRecorderPlayer.stopRecorder().catch(() => {});
+    };
+  }, []);
+
+  // A mensagem aparece na hora, mas só vira "enviada" depois que o Bluetooth
+  // aceita o envio. Qualquer erro fica visível nela.
+  const enviar = async (
+    novaMensagem: Mensagem,
+    type: PacoteChat['type'],
+    content: string,
+  ) => {
+    setHistorico(prev => [...prev, { ...novaMensagem, status: 'enviando' }]);
+
+    let status: Mensagem['status'] = 'enviada';
     try {
-      await device.write(payload);
-      console.log('Texto enviado via Bluetooth:', payload);
+      if (!conexao) {
+        throw new Error('Não há conexão Bluetooth.');
+      }
+      await conexao.enviar({ type, content, timestamp: novaMensagem.timestamp });
     } catch (error) {
-      console.error('Erro ao enviar texto via Bluetooth:', error);
+      console.warn('Erro ao enviar via Bluetooth:', error);
+      status = 'falhou';
     }
+
+    setHistorico(prev =>
+      prev.map(item => (item.id === novaMensagem.id ? { ...item, status } : item)),
+    );
   };
 
-
-
-const enviarMensagem = async () => {
-  if (mensagem.trim() === '') return;
-
-  const novaMensagem: Mensagem = {
-    id: Date.now().toString(),
-    texto: mensagem,
+  const criarMensagem = (): Mensagem => ({
+    id: novoId(),
+    texto: '',
     deviceId: device.address,
     timestamp: Date.now(),
     isSent: true,
+  });
+
+  const enviarMensagem = async () => {
+    if (mensagem.trim() === '') {
+      return;
+    }
+    setMensagem('');
+    await enviar({ ...criarMensagem(), texto: mensagem }, 'text', mensagem);
   };
 
-  setHistorico(prev => [...prev, novaMensagem]);
-  setMensagem('');
-
-  
-  try {
-    await enviarmensagembluetooth(novaMensagem.texto);
-    console.log('Mensagem enviada com sucesso via Bluetooth');
-  } catch (error) {
-    console.error('Erro ao enviar mensagem via Bluetooth:', error);
-  }
-};
-
+  // Envia o conteúdo do arquivo: o caminho dele só existe neste celular.
+  const enviarArquivo = async (type: 'image' | 'audio', uri: string) => {
+    try {
+      const base64 = await lerArquivo(uri);
+      const novaMensagem = criarMensagem();
+      const copia = await salvarArquivo(type, novaMensagem.id, base64);
+      if (type === 'image') {
+        novaMensagem.imageUri = copia;
+      } else {
+        novaMensagem.audioPath = copia;
+      }
+      await enviar(novaMensagem, type, base64);
+    } catch (error) {
+      Alert.alert(
+        'Não foi possível enviar',
+        error instanceof Error ? error.message : 'Erro ao ler o arquivo.',
+      );
+    }
+  };
 
   const formatDate = (timestamp: number) => {
     return new Date(timestamp).toLocaleTimeString('pt-BR', {
@@ -196,96 +243,73 @@ const enviarMensagem = async () => {
 
   const iniciarGravacao = async () => {
     const permissao = await solicitarPermissaoAudio();
-    if (!permissao) return;
+    if (!permissao) {
+      return;
+    }
 
-    const result = await audioRecorderPlayer.startRecorder();
-    setAudioPath(result);
-    setGravando(true);
-    setModalVisible(true);
+    try {
+      // Um arquivo por gravação, para uma não sobrescrever a outra.
+      await audioRecorderPlayer.startRecorder(
+        `${RNFS.CachesDirectoryPath}/gravacao-${Date.now()}.mp4`,
+        AUDIO_PARA_BLUETOOTH,
+      );
+      inicioGravacao.current = Date.now();
+      setModalVisible(true);
+    } catch (error) {
+      console.warn('Erro ao iniciar gravação:', error);
+      Alert.alert('Erro', 'Não foi possível gravar o áudio.');
+    }
   };
 
   const pararGravacao = async () => {
-    try {
-      const result = await audioRecorderPlayer.pauseRecorder()
-      console.log("Gravação parada:", result); // Verifique se o áudio parou
-      setGravando(false);
-      return result;
-    } catch (error) {
-      console.log("Erro ao parar gravação:", error);
+    const falta = GRAVACAO_MINIMA_MS - (Date.now() - inicioGravacao.current);
+    if (falta > 0) {
+      await new Promise<void>(resolve => setTimeout(resolve, falta));
     }
+    return audioRecorderPlayer.stopRecorder();
   };
 
   const cancelarEnvioAudio = async () => {
+    setModalVisible(false);
     try {
-      if (gravando) {
-        await pararGravacao();
-      }
-      setAudioPath('');
-      setModalVisible(false);
+      await pararGravacao();
     } catch (error) {
-      console.log("Erro ao cancelar envio de áudio:", error);
-    }
-  };
-  const enviarAudio = async (path: string) => {
-    if (!device) return;
-  
-    const mensagem = {
-      type: 'audio',
-      content: path, // Caminho local do áudio no dispositivo
-      timestamp: Date.now(),
-    };
-  
-    try {
-      const json = JSON.stringify(mensagem);
-      await device.write(json);
-  
-      const novaMensagem: Mensagem = {
-        id: Date.now().toString(),
-        texto: '',
-        deviceId: device.address,
-        timestamp: mensagem.timestamp,
-        isSent: true,
-        audioPath: path,
-      };
-  
-      setHistorico(prev => [...prev, novaMensagem]);
-    } catch (error) {
-      console.error('Erro ao enviar áudio:', error);
-    }
-  };
-  
-  
-  
-  const pedirPermissoesArmazenamento = async () => {
-    const granted = await PermissionsAndroid.request(
-      PermissionsAndroid.PERMISSIONS.READ_EXTERNAL_STORAGE
-    );
-    if (granted !== PermissionsAndroid.RESULTS.GRANTED) {
-      console.log("Permissão de leitura de armazenamento negada");
+      console.warn('Erro ao cancelar gravação:', error);
     }
   };
 
-
-const reproduzirAudio = (path: string) => {
-  const sound = new Sound(path, '', (error) => {
-    if (error) {
-      console.log('Erro ao carregar áudio', error);
-      return;
+  const enviarAudio = async () => {
+    setModalVisible(false);
+    try {
+      const caminho = await pararGravacao();
+      await enviarArquivo('audio', caminho);
+    } catch (error) {
+      console.warn('Erro ao parar gravação:', error);
+      Alert.alert('Erro', 'Não foi possível concluir a gravação.');
     }
-    sound.play((success) => {
-      if (!success) {
-        console.log('Erro na reprodução do áudio');
+  };
+
+  const reproduzirAudio = (path: string) => {
+    const sound = new Sound(path, '', (error) => {
+      if (error) {
+        console.log('Erro ao carregar áudio', error);
+        return;
       }
+      sound.play((success) => {
+        if (!success) {
+          console.log('Erro na reprodução do áudio');
+        }
+        sound.release();
+      });
     });
-  });
-};
+  };
 
-  
-  
+  const mensagensOrdenadas = [...historico].sort((a, b) => a.timestamp - b.timestamp);
+
   const renderMensagem = ({ item, index }: { item: Mensagem; index: number }) => {
     const showDate =
       index === 0 ||
-      new Date(historico[index - 1].timestamp).getDate() !== new Date(item.timestamp).getDate();
+      new Date(mensagensOrdenadas[index - 1].timestamp).getDate() !== new Date(item.timestamp).getDate();
   
     return (
       <View>
@@ -332,12 +356,17 @@ const reproduzirAudio = (path: string) => {
               ]}
             >
               {formatDate(item.timestamp)}
+              {item.status === 'enviando' && ' · enviando...'}
             </Text>
+            {item.status === 'falhou' && (
+              <Text style={styles.falha}>⚠️ Não enviada</Text>
+            )}
           </View>
         </View>
       </View>
     );
   };
+
   const solicitarPermissaoCamera = async () => {
     if (Platform.OS === 'android') {
       const granted = await PermissionsAndroid.request(
@@ -348,37 +377,6 @@ const reproduzirAudio = (path: string) => {
     return true;
   };
 
-  const enviarFoto = async (uri: string) => {
-    if (!device) return;
-  
-    const mensagem = {
-      type: 'image',
-      content: uri, 
-      timestamp: Date.now(),
-    };
-  
-    try {
-      const json = JSON.stringify(mensagem);
-      await device.write(json);
-  
-      const novaMensagem: Mensagem = {
-        id: Date.now().toString(),
-        texto: '',
-        deviceId: device.address,
-        timestamp: mensagem.timestamp,
-        isSent: true,
-        imageUri: uri,
-      };
-  
-      setHistorico(prev => [...prev, novaMensagem]);
-    } catch (error) {
-      console.error('Erro ao enviar imagem:', error);
-    }
-  };
-  
-
-
-
   const abrirCamera = async () => {
     const permissao = await solicitarPermissaoCamera();
     if (!permissao) return;
@@ -388,6 +386,10 @@ const reproduzirAudio = (path: string) => {
       includeBase64: false,
       saveToPhotos: false,
       cameraType: 'back' as const,
+      // Reduz a foto: o Bluetooth clássico é lento.
+      maxWidth: 1280,
+      maxHeight: 1280,
+      quality: 0.6 as const,
     };
   
     launchCamera(options, (response) => {
@@ -398,22 +400,25 @@ const reproduzirAudio = (path: string) => {
       } else if (response.assets && response.assets[0]?.uri) {
         const fotoUri = response.assets[0].uri;
         if (fotoUri) {
-          enviarFoto(fotoUri);
+          enviarArquivo('image', fotoUri);
         } else {
           console.log('URI da foto é inválido');
         }
       }
     });
   };
-  
-  
 
   return (
     <View style={styles.container}>
       <Text style={styles.titulo}>{device.name}</Text>
+      {!conectado && (
+        <Text style={styles.desconectado}>
+          Desconectado. Volte e conecte de novo para enviar mensagens.
+        </Text>
+      )}
 
       <FlatList
-        data={historico.sort((a, b) => a.timestamp - b.timestamp)}  // Ordena pelo timestamp
+        data={mensagensOrdenadas}
         keyExtractor={(item) => item.id}
         renderItem={renderMensagem}
         contentContainerStyle={styles.flatListContent}
@@ -427,29 +432,30 @@ const reproduzirAudio = (path: string) => {
           value={mensagem}
           onChangeText={setMensagem}
           onSubmitEditing={enviarMensagem}
+          editable={conectado}
         />
         <TouchableOpacity
-          style={[styles.sendButton, !mensagem.trim() && styles.disabledButton]}
+          style={[styles.sendButton, (!conectado || !mensagem.trim()) && styles.disabledButton]}
           onPress={enviarMensagem}
-          disabled={!mensagem.trim()}
+          disabled={!conectado || !mensagem.trim()}
         >
           <Image source={require('../../assets/send.png')} style={styles.sendIcon} />
         </TouchableOpacity>
-        <TouchableOpacity onPress={abrirCamera}>
+        <TouchableOpacity onPress={abrirCamera} disabled={!conectado}>
           <Image source={require('../../assets/camm.png')} style={styles.camButton} />
         </TouchableOpacity>
-        <TouchableOpacity onPress={iniciarGravacao}>
+        <TouchableOpacity onPress={iniciarGravacao} disabled={!conectado}>
           <Image source={require('../../assets/mic.png')} style={styles.micButton} />
         </TouchableOpacity>
       </View>
 
-      <Modal visible={modalVisible} transparent animationType="slide">
+      <Modal visible={modalVisible} transparent animationType="slide" onRequestClose={cancelarEnvioAudio}>
         <View style={styles.modalOverlay}>
           <View style={styles.modalContent}>
-            <Text style={styles.modalText}>Deseja enviar este áudio?</Text>
+            <Text style={styles.modalText}>Gravando... Toque em Enviar ao terminar.</Text>
             <View style={styles.modalButtons}>
-              <Button title="Cancelar" onPress={()=>{cancelarEnvioAudio}} color="red" />
-              <Button title="Enviar" onPress={() => enviarAudio(audioPath)} color= "Green" />
+              <Button title="Cancelar" onPress={cancelarEnvioAudio} color="red" />
+              <Button title="Enviar" onPress={enviarAudio} color="green" />
             </View>
           </View>
         </View>
@@ -470,6 +476,17 @@ const styles = StyleSheet.create({
     marginBottom: 20,
     textAlign: 'center',
     color: '#333',
+  },
+  desconectado: {
+    textAlign: 'center',
+    color: '#B00020',
+    marginBottom: 12,
+  },
+  falha: {
+    fontSize: 12,
+    marginTop: 2,
+    color: '#B00020',
+    textAlign: 'right',
   },
   flatListContent: {
     paddingBottom: 16,
